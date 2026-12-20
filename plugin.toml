@@ -1,0 +1,6 @@
+id = "cache-ttl"
+name = "Cache TTL"
+version = "1.0.0"
+contract = "1.22"
+entry = "init.js"
+description = "Shows the active session model's prompt-cache TTL in the session header"
