@@ -67,7 +67,17 @@ Or enable session warming:
 
 Warming sends keep-alive requests at 90% of a configured `cache.ttl`, or every 4 minutes when no TTL is set. It stops after `duration` from the latest normal request (default 30 minutes); a new normal request resets the window. The badge's countdown is based on the session's last request timestamp.
 
-`settings.cache.ttl` is sent to the provider as given. Some routes — such as OpenCode Go's portable routing for OpenAI-style models — reject `prompt_cache_options`, so use warming there instead of `ttl`.
+`settings.cache.ttl` is sent to the provider as given.
+
+### OpenCode Go: `ttl` config is invalid
+
+Do **not** set `settings.cache.ttl` on `opencode-go` for OpenAI-style models. OpenCode translates a non-`24h` `ttl` into OpenAI Responses `prompt_cache_options.ttl`, but OpenCode Go's portable routing is not a native Responses target and rejects the request with:
+
+```text
+invalid_request_error: prompt_cache_options: requires a native Responses target; portable routing requires the full conversation in input
+```
+
+Use `providers.opencode-go.settings.cache.warming: true` (without `ttl`) instead; the badge then shows the warming countdown. A `ttl` on Anthropic-style routes (where it becomes `cache_control.ttl`) is fine.
 
 ## How it works
 
