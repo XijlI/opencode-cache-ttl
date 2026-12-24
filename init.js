@@ -128,7 +128,7 @@ function configuredTtl(config, session) {
   return modelTtl || providerTtl;
 }
 
-function makeTtl(raw, configured) {
+function makeTtl(raw, configured, manual) {
   if (!raw) return null;
   const parsed = parseDuration(raw);
   return {
@@ -136,7 +136,19 @@ function makeTtl(raw, configured) {
     text: parsed ? parsed.text : String(raw),
     configured,
     known: parsed !== null,
+    manual: manual === true,
   };
+}
+
+function sessionKey(session) {
+  return session.providerId + "/" + session.modelId;
+}
+
+// Manual TTL override for a provider/model, from the persisted store.
+function readManualTtl(map, session) {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+  const raw = map[sessionKey(session)];
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 // Cache lifetime the provider applies when OpenCode sends no cache.ttl. Only
@@ -168,8 +180,9 @@ function defaultHint(model) {
 }
 
 // Prompt-cache lifetime: configured TTL (provider or model), else the
-// effective value from the model catalog, else a known provider default.
-function resolveTtl(model, config, session) {
+// effective value from the model catalog, else a manual override (display only,
+// used when no explicit cache.ttl is configured), else a known provider default.
+function resolveTtl(model, config, session, manualRaw) {
   const fromConfig = makeTtl(configuredTtl(config, session), true);
   if (fromConfig) return fromConfig;
 
@@ -178,6 +191,9 @@ function resolveTtl(model, config, session) {
     const fromCatalog = makeTtl(String(cache.ttl), true);
     if (fromCatalog) return fromCatalog;
   }
+
+  const fromManual = makeTtl(manualRaw, false, true);
+  if (fromManual) return fromManual;
 
   return providerDefault(model);
 }
@@ -280,10 +296,62 @@ function resolveWarming(config, session, model, ttl) {
 module.exports = plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server");
   const Sessions = ctx.GetService("Sessions");
+  const Store = ctx.GetService("Store");
+  const Dialog = ctx.GetService("Dialog");
 
   // Refetch the model catalog and config when providers/models/config reload.
   const reload = ctx.CreateSignal();
   const refresh = () => reload.Fire();
+
+  // Display-only TTL per provider/model, saved by the user through the badge.
+  const manualTtl = Store.Value("manual-ttl", {});
+  manualTtl.Changed.Connect(refresh);
+
+  function writeManualTtl(session, value) {
+    const current = manualTtl.Get();
+    const next = {};
+    if (current && typeof current === "object" && !Array.isArray(current)) {
+      for (const key of Object.keys(current)) next[key] = current[key];
+    }
+    const key = sessionKey(session);
+    if (value) next[key] = value;
+    else delete next[key];
+    manualTtl.Set(next);
+  }
+
+  async function editManualTtl(session) {
+    const label = `${session.providerId} / ${session.modelId}`;
+    let initial = readManualTtl(manualTtl.Get(), session) || "";
+    while (true) {
+      const answer = await Dialog.PromptAsync({
+        title: "Manual cache TTL",
+        body:
+          `Display-only TTL for ${label}. It is not sent to the provider; it only affects the badge and expiry estimate. ` +
+          "Use a duration like 30m or 1h. Leave empty to reset to the default.",
+        initial,
+        placeholder: "30m",
+        confirmLabel: "Save",
+        cancelLabel: "Cancel",
+      });
+      if (answer === null || answer === undefined) return;
+      const text = String(answer).trim();
+      if (!text) {
+        writeManualTtl(session, null);
+        return;
+      }
+      if (parseSpanMs(text) === null) {
+        await Dialog.AlertAsync({
+          title: "Invalid TTL",
+          body: `"${text}" is not a positive duration. Try 30m, 1h, or 90 minutes.`,
+        });
+        initial = text;
+        continue;
+      }
+      writeManualTtl(session, text);
+      return;
+    }
+  }
+
   Server.OnEvent("provider.").Connect(refresh);
   Server.OnEvent("model.").Connect(refresh);
   Server.OnEvent("models-dev.").Connect(refresh);
@@ -324,6 +392,7 @@ module.exports = plugin.defineWindow((ctx) => {
       const usage = session.usage;
       const usageCreated = session.usageCreated;
       const compact = props.compact === true;
+      const manualRaw = readManualTtl(manualTtl.Get(), session);
       const memoVersion = [
         "cache-ttl",
         session.version,
@@ -331,6 +400,7 @@ module.exports = plugin.defineWindow((ctx) => {
         session.modelId,
         usageCreated === undefined ? "" : String(usageCreated),
         usage ? `${usage.cacheRead}:${usage.cacheWrite}` : "",
+        manualRaw || "",
         compact ? "compact" : "full",
         String(catalogRes.generation),
         String(configRes.generation),
@@ -339,12 +409,16 @@ module.exports = plugin.defineWindow((ctx) => {
 
       return view.Memo("cache-ttl-badge", memoVersion, () => {
         const model = findModel(models, session);
-        const ttl = resolveTtl(model, config, session);
+        const ttl = resolveTtl(model, config, session, manualRaw);
+        const canSetManual = !ttl || !ttl.configured;
         const warming = resolveWarming(config, session, model, ttl);
         const now = Date.now();
         const warmingRemaining =
           warming && usageCreated !== undefined ? usageCreated + warming.durationMs - now : null;
         const warmingActive = Boolean(warming) && warmingRemaining !== null && warmingRemaining > 0;
+        const ttlRemaining =
+          ttl && ttl.known && ttl.ms && usageCreated !== undefined ? usageCreated + ttl.ms - now : null;
+        const ttlActive = ttlRemaining !== null && ttlRemaining > 0;
 
         let label;
         if (warming) {
@@ -354,11 +428,18 @@ module.exports = plugin.defineWindow((ctx) => {
           } else {
             label = compact ? "Warm idle" : "Warming idle";
           }
+        } else if (ttlRemaining !== null) {
+          if (ttlActive) {
+            const remainingText = fmtSpan(ttlRemaining);
+            label = compact ? "TTL " + remainingText : "Cache TTL " + remainingText + " left";
+          } else {
+            label = compact ? "Expired" : "Cache expired";
+          }
         } else {
           const shortText = ttl && ttl.text ? ttl.text : "default";
           label = compact ? "TTL " + shortText : "Cache TTL " + shortText;
         }
-        const variant = warmingActive || (ttl && ttl.configured) ? "subtle" : "neutral";
+        const variant = warmingActive || ttlActive ? "subtle" : "neutral";
 
         // Native `help` tooltips are what Desktop's own controls use; they take
         // plain text with newlines for lines.
@@ -389,7 +470,9 @@ module.exports = plugin.defineWindow((ctx) => {
           lines.push(
             ttl.configured
               ? `Cache TTL ${ttl.text} (configured)`
-              : `Cache TTL ${ttl.text} (provider default; no cache.ttl set)`,
+              : ttl.manual
+                ? `Cache TTL ${ttl.text} (manual; display only, not sent to provider)`
+                : `Cache TTL ${ttl.text} (provider default; no cache.ttl set)`,
           );
         } else {
           lines.push("Cache TTL not configured (provider default)");
@@ -416,10 +499,26 @@ module.exports = plugin.defineWindow((ctx) => {
 
         lines.push(`Set: providers.${session.providerId}.settings.cache.ttl`);
         lines.push(`Or: providers.${session.providerId}.models.${session.modelId}.settings.cache.ttl`);
+        if (canSetManual) {
+          lines.push(ttl && ttl.manual ? "Click badge to edit or clear the manual TTL" : "Click badge to set a manual TTL (display only)");
+        } else {
+          lines.push("Manual TTL is ignored while a configured cache.ttl is set");
+        }
 
-        return ui.row({ help: lines.join("\n"), helpSide: "bottom", align: "center", shrink: false }, [
-          ui.badge({ text: label, variant, mono: true }),
-        ]);
+        const row = {
+          help: lines.join("\n"),
+          helpSide: "bottom",
+          align: "center",
+          shrink: false,
+        };
+        if (canSetManual) {
+          row.onPress = view.Handler(() => editManualTtl(session));
+          row.role = "button";
+          row.label = "Set manual cache TTL";
+          row.focusable = true;
+          row.cursor = "pointer";
+        }
+        return ui.row(row, [ui.badge({ text: label, variant, mono: true })]);
       });
     },
   });

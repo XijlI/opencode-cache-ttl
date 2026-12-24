@@ -6,16 +6,23 @@ An OpenCode Desktop GUI plugin that shows the active session model's prompt-cach
 
 - **Warming active:** `Warming 17m left` (compact: `Warm 17m`), counting down the remaining warming window.
 - **Warming configured but idle/expired:** `Warming idle`.
-- **Warming off:** `Cache TTL 5m` when a TTL is configured or has a known provider default (Anthropic/Bedrock style), otherwise `Cache TTL default`.
+- **Warming off, known TTL:** `Cache TTL 29m left` (compact: `TTL 29m`), counting down from the session's last request; `Cache expired` once past the TTL. Before any request, it shows the static TTL (`Cache TTL 30m`).
+- **Warming off, TTL unknown:** `Cache TTL default`.
 
 Hovering the badge shows:
 
 - model and provider
-- warming window and ping interval, or TTL source (configured / provider default)
+- warming window and ping interval, or TTL source (configured / manual / provider default)
 - estimated cache expiry from the last request when the TTL is known
 - last-step cache read/write tokens
 - age of the last request
 - config paths for setting the TTL
+
+## Manual TTL
+
+When no `settings.cache.ttl` is configured for the session's model, clicking the header badge opens a prompt to set a manual TTL (for example `30m` or `1h`). It is saved per provider/model and used for the badge and expiry estimate only — it is **not** sent to the provider, so it is safe for providers like OpenCode Go that reject a `cache.ttl`.
+
+Precedence: configured `settings.cache.ttl` (provider or model, or the model catalog's value) > manual TTL > known provider default. Leave the prompt empty to clear the manual TTL. While an explicit `settings.cache.ttl` is configured, the badge is not clickable and the manual value is ignored.
 
 ## Install
 
@@ -86,5 +93,6 @@ The plugin registers a `session.header` slot and reads only server data:
 - `Sessions.Get(sessionId)` for the session model, usage, and last request timestamp
 - `GET /api/model` for the model catalog
 - `GET /api/config` for the layered config documents
+- the plugin's `manual-ttl` store for manual TTL overrides
 
 It refreshes on provider/model/config/location server events and ticks every 20 seconds to keep countdowns and expiry estimates current. No capabilities are declared.
